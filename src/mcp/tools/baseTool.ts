@@ -7,7 +7,7 @@ import { getStore } from '../../deps';
 import { ToolResult } from '../types';
 import { REPORT_TIMEZONE, parseIso, resolveDateRange, todayInTimezone } from './dates';
 import { likePattern } from './asistenciaTool';
-import { Asesor, SQL_ASESORES_TIPO6, cargarUsuarios, etiquetaAsesor, quitarTelefonosRepetidos, rankingAsesores, resolverAsesores } from './baseComun';
+import { Asesor, SQL_ASESORES_TIPO6, SQL_CUPOS_FALTANTES_CONTAR, SQL_CUPOS_INSERT_FALTANTES, cargarUsuarios, etiquetaAsesor, quitarTelefonosRepetidos, rankingAsesores, resolverAsesores } from './baseComun';
 
 /**
  * Herramientas buscar_base / aplicar_base / encerar_cupos.
@@ -54,6 +54,11 @@ export interface BaseParams {
   asesores?: Array<string | number>;
   /** Con asesores es obligatorio: true = aplicar el criterio de Asterisk; false = todos sus contactos en esos estados, sin Asterisk. */
   con_llamadas?: boolean;
+  /** Solo modo normal, OBLIGATORIO: 'nuevo' (identificador nuevo) o 'agregar_a_existente' (+ identificador_existente). */
+  destino?: 'nuevo' | 'agregar_a_existente';
+  identificador_existente?: string;
+  /** Solo con para_predictivo, OBLIGATORIO: 'reemplazar' (desmarca los predictivos actuales) o 'agregar' (no desmarca). */
+  modo_predictivo?: 'reemplazar' | 'agregar';
 }
 
 /** Falta una respuesta del usuario: la herramienta la pide y no busca ni escribe. */
@@ -320,6 +325,24 @@ export const SQL_LOTE_INSERT =
 export const sqlHistorial = (n: number) =>
   'INSERT INTO mcp_base_historial (id_lote, id_lista, fecha_hora, id_banco, asignado_anterior, estado_anterior, identificador_anterior, observaciones_anterior, fecha_asignacion_anterior) ' +
   `SELECT ?, id_lista, ?, banco, asignado, estado, LEFT(identificador, 100), LEFT(observaciones, 255), fecha_asignacion FROM notas_registros WHERE banco = ? AND id_lista IN (${marcas(n)})`;
+/** Guarda dentro de la transacción: los contactos a liberar siguen cumpliendo el filtro de estados y asesores (nunca se libera lo que ya cambió). */
+export const buildGuardia = (f: FiltroNormalizado, ids: number[]): { sql: string; values: Array<string | number> } => {
+  const marks = (n: number) => Array(n).fill('?').join(',');
+  const values: Array<string | number> = [f.banco, ...ids];
+  let sql = `SELECT COUNT(*) AS n FROM notas_registros WHERE banco = ? AND id_lista IN (${marks(ids.length)})`;
+  if (f.estadosIncluir) {
+    sql += ` AND estado IN (${marks(f.estadosIncluir.length)})`;
+    values.push(...f.estadosIncluir);
+  } else if (f.estadosExcluir.length) {
+    sql += ` AND estado NOT IN (${marks(f.estadosExcluir.length)})`;
+    values.push(...f.estadosExcluir);
+  }
+  if (f.asesores) {
+    sql += ` AND asignado IN (${marks(f.asesores.length)})`;
+    values.push(...f.asesores);
+  }
+  return { sql, values };
+};
 export const SQL_CONTAR_CUPOS_USUARIOS = 'SELECT COUNT(*) AS n FROM usuarios WHERE tipo = 6 AND estado = 0';
 export const SQL_CONTAR_PREDICTIVOS = 'SELECT COUNT(*) AS n FROM notas_registros WHERE predictivo = 1';
 
@@ -382,6 +405,9 @@ interface Plan {
   conLlamadas: boolean;
   criterio: 'sin_registro_y_ceros' | 'solo_sin_registro';
   asesoresSel: Asesor[];
+  destino: 'nuevo' | 'agregar_a_existente' | null;
+  modoPredictivo: 'reemplazar' | 'agregar' | null;
+  cuposPorCrear: number;
   porAsesor: Asesor[] | null;
   repetidas: number;
   evaluacion: Evaluacion;
@@ -469,18 +495,46 @@ const calcularPlan = async (p: BaseParams, userId: string, deps: BaseDeps): Prom
   const bloqueos: string[] = [];
   const advertencias: string[] = [];
   let identificador: string | null = null;
-  try {
-    identificador = construirIdentificador({
-      hoy,
-      prefijo: banco.prefijo,
-      cantidad: ids.length,
-      predictivo: modo === 'predictivo',
-      nombre: p.nombre_identificador
-    });
-    if (identificador.length > MAX_IDENTIFICADOR) throw new Error(`El identificador no puede superar ${MAX_IDENTIFICADOR} caracteres.`);
-  } catch (e: any) {
-    bloqueos.push(e.message);
-    identificador = null;
+  const destino = modo === 'normal' ? p.destino ?? null : null;
+  const modoPredictivo = modo === 'predictivo' ? p.modo_predictivo ?? null : null;
+  if (modo === 'normal') {
+    if (p.modo_predictivo) bloqueos.push('modo_predictivo solo aplica con para_predictivo=true.');
+    if (!destino) {
+      bloqueos.push(
+        'Falta el destino: pregunte al usuario si los contactos van a un identificador NUEVO (destino="nuevo", nombre opcional) o a uno EXISTENTE (destino="agregar_a_existente" + identificador_existente).'
+      );
+    }
+  } else {
+    if (p.destino || p.identificador_existente) bloqueos.push('destino e identificador_existente no aplican al predictivo (usa el identificador AAAA-MM-DD SIGLA-PREDICTIVO).');
+    if (!modoPredictivo) {
+      bloqueos.push(
+        'Falta modo_predictivo: pregunte al usuario si REEMPLAZA los predictivos actuales (modo_predictivo="reemplazar", los desmarca) o los AGREGA a los que ya hay (modo_predictivo="agregar", no desmarca nada).'
+      );
+    }
+  }
+  if (destino === 'agregar_a_existente') {
+    if (p.nombre_identificador) bloqueos.push('Con destino "agregar_a_existente" no se indica nombre_identificador (use identificador_existente).');
+    identificador = (p.identificador_existente ?? '').trim() || null;
+    if (!identificador) bloqueos.push('Con destino "agregar_a_existente" indique identificador_existente.');
+    else if (identificador.length > MAX_IDENTIFICADOR) {
+      bloqueos.push(`El identificador no puede superar ${MAX_IDENTIFICADOR} caracteres.`);
+      identificador = null;
+    }
+  } else {
+    if (destino === 'nuevo' && p.identificador_existente) bloqueos.push('Con destino "nuevo" no se indica identificador_existente.');
+    try {
+      identificador = construirIdentificador({
+        hoy,
+        prefijo: banco.prefijo,
+        cantidad: ids.length,
+        predictivo: modo === 'predictivo',
+        nombre: p.nombre_identificador
+      });
+      if (identificador.length > MAX_IDENTIFICADOR) throw new Error(`El identificador no puede superar ${MAX_IDENTIFICADOR} caracteres.`);
+    } catch (e: any) {
+      bloqueos.push(e.message);
+      identificador = null;
+    }
   }
   if (!ids.length) bloqueos.push('No hay registros para liberar con estos criterios.');
 
@@ -488,6 +542,7 @@ const calcularPlan = async (p: BaseParams, userId: string, deps: BaseDeps): Prom
   let cuposExistentes = 0;
   let registrosConEseIdentificador = 0;
   let predictivosActuales = 0;
+  let cuposPorCrear = 0;
   if (ids.length && identificador) {
     if (modo === 'normal') {
       const [u, c, r] = await Promise.all([
@@ -498,13 +553,23 @@ const calcularPlan = async (p: BaseParams, userId: string, deps: BaseDeps): Prom
       usuariosConCupo = numero(u.rows[0]?.n);
       cuposExistentes = numero(c.rows[0]?.n);
       registrosConEseIdentificador = numero(r.rows[0]?.n);
-      if (cuposExistentes > 0) {
-        bloqueos.push(
-          `Ya existen ${cuposExistentes} cupos para el identificador "${identificador}": crearlos de nuevo los duplicaría. Use otro nombre (nombre_identificador).`
-        );
-      }
-      if (registrosConEseIdentificador > 0) {
-        advertencias.push(`Ya hay ${registrosConEseIdentificador} registros con el identificador "${identificador}"; los liberados se sumarían a ese lote.`);
+      if (destino === 'agregar_a_existente') {
+        const f = await deps.consultar(SQL_CUPOS_FALTANTES_CONTAR, [banco.id, identificador]);
+        cuposPorCrear = numero(f.rows[0]?.n);
+        if (cuposExistentes === 0 && registrosConEseIdentificador === 0) {
+          bloqueos.push(`El identificador "${identificador}" no existe en el banco ${banco.id} (ni en cupos ni en contactos). Revise el nombre o use destino "nuevo".`);
+        }
+        if (cuposPorCrear === 0) advertencias.push('No hay cupos por crear (todos los asesores activos ya tienen cupo para este identificador).');
+      } else {
+        cuposPorCrear = usuariosConCupo;
+        if (cuposExistentes > 0) {
+          bloqueos.push(
+            `Ya existen ${cuposExistentes} cupos para el identificador "${identificador}": crearlos de nuevo los duplicaría. Use otro nombre (nombre_identificador) o destino "agregar_a_existente".`
+          );
+        }
+        if (registrosConEseIdentificador > 0) {
+          advertencias.push(`Ya hay ${registrosConEseIdentificador} registros con el identificador "${identificador}"; los liberados se sumarían a ese lote.`);
+        }
       }
       if (usuariosConCupo === 0) advertencias.push('No hay usuarios tipo 6 activos: no se crearía ningún cupo.');
     } else {
@@ -528,12 +593,14 @@ const calcularPlan = async (p: BaseParams, userId: string, deps: BaseDeps): Prom
     a: asterisk,
     cl: conLlamadas,
     cr: criterio,
+    dst: destino,
+    mp: modoPredictivo,
     n: identificador,
     h: hashIds(ids),
     c: ids.length
   };
   return {
-    modo, hoy, filtro, banco, asterisk, conLlamadas, criterio, asesoresSel, porAsesor, repetidas: unicas.repetidas, evaluacion, ids, identificador, usuariosConCupo, cuposExistentes,
+    modo, hoy, filtro, banco, asterisk, conLlamadas, criterio, asesoresSel, destino, modoPredictivo, cuposPorCrear, porAsesor, repetidas: unicas.repetidas, evaluacion, ids, identificador, usuariosConCupo, cuposExistentes,
     registrosConEseIdentificador, predictivosActuales, bloqueos, advertencias, firma
   };
 };
@@ -542,7 +609,7 @@ const resumenPlan = (plan: Plan) => {
   const lib = plan.evaluacion.liberables;
   return {
     banco: `${plan.banco.id} ${plan.banco.nombre}${plan.banco.prefijo ? ` (${plan.banco.prefijo})` : ''}`,
-    modo: plan.modo === 'predictivo' ? 'PREDICTIVO' : 'normal (con cupos)',
+    modo: plan.modo === 'predictivo' ? `PREDICTIVO (${plan.modoPredictivo ?? 'sin elegir'})` : `normal (con cupos, destino ${plan.destino ?? 'sin elegir'})`,
     zona_horaria: REPORT_TIMEZONE,
     filtros: {
       fecha_alta: `${plan.filtro.desde} a ${plan.filtro.hastaExclusivo} (exclusivo)`,
@@ -569,13 +636,17 @@ const resumenPlan = (plan: Plan) => {
       plan.modo === 'normal'
         ? {
             registros_que_se_liberan: plan.ids.length,
-            cupos_que_se_crean: plan.usuariosConCupo,
+            cupos_que_se_crean: plan.cuposPorCrear,
             nota: 'Se guarda el estado anterior de cada registro; asignado=0, estado=0, observaciones vacías e identificador nuevo.'
           }
         : {
             registros_que_se_liberan: plan.ids.length,
-            predictivos_actuales_que_se_desmarcan: plan.predictivosActuales,
-            nota: 'No se crean cupos. Primero se desmarcan los predictivos actuales y luego se marcan estos.'
+            predictivos_actuales_que_se_desmarcan: plan.modoPredictivo === 'agregar' ? 0 : plan.predictivosActuales,
+            predictivos_actuales_que_se_mantienen: plan.modoPredictivo === 'agregar' ? plan.predictivosActuales : undefined,
+            nota:
+              plan.modoPredictivo === 'agregar'
+                ? 'No se crean cupos ni se desmarca nada: estos se agregan a los predictivos actuales.'
+                : 'No se crean cupos. Primero se desmarcan los predictivos actuales y luego se marcan estos.'
           },
     desglose_a_liberar: {
       por_estado: contar(lib, 'estado_descripcion', 15),
@@ -651,18 +722,31 @@ export const handleAplicarBase = async (params: AplicarBaseParams, userId: strin
     const usuario = await deps.usuarioMcp(userId);
     const fechaHora = fechaHoraEcuador(deps.ahora());
     const filtrosJson = JSON.stringify({
-      filtro: plan.filtro, asterisk: plan.asterisk, con_llamadas: plan.conLlamadas, criterio_llamadas: plan.criterio, para_predictivo: plan.modo === 'predictivo'
+      filtro: plan.filtro, asterisk: plan.asterisk, con_llamadas: plan.conLlamadas, criterio_llamadas: plan.criterio, para_predictivo: plan.modo === 'predictivo',
+      destino: plan.destino, modo_predictivo: plan.modoPredictivo
     });
 
     const resultado = await deps.transaccion(async (tx) => {
       let cuposEsperados: number | null = null;
       let desmarcadosAntes: number | null = null;
-      if (plan.modo === 'normal') {
+      if (plan.modo === 'normal' && plan.destino === 'nuevo') {
         const dup = await tx.consultar('SELECT COUNT(*) AS n FROM notas_registros_cupos WHERE id_banco = ? AND id_identificador = ?', [bancoId, identificador]);
         if (numero(dup[0]?.n) > 0) throw new Error(`Ya existen cupos para "${identificador}"; no se aplicó nada.`);
         cuposEsperados = numero((await tx.consultar(SQL_CONTAR_CUPOS_USUARIOS))[0]?.n);
+      } else if (plan.modo === 'normal') {
+        cuposEsperados = numero((await tx.consultar(SQL_CUPOS_FALTANTES_CONTAR, [bancoId, identificador]))[0]?.n);
       } else {
-        desmarcadosAntes = numero((await tx.consultar(SQL_CONTAR_PREDICTIVOS))[0]?.n);
+        desmarcadosAntes = plan.modoPredictivo === 'agregar' ? 0 : numero((await tx.consultar(SQL_CONTAR_PREDICTIVOS))[0]?.n);
+      }
+
+      // Guarda: lo que se va a liberar sigue cumpliendo el filtro de estados y asesores (nunca una venta ni un estado excluido).
+      let vigentes = 0;
+      for (const lote_ids of lotes(plan.ids)) {
+        const g = buildGuardia(plan.filtro, lote_ids);
+        vigentes += numero((await tx.consultar(g.sql, g.values))[0]?.n);
+      }
+      if (vigentes !== plan.ids.length) {
+        throw new Error(`Solo ${vigentes} de ${plan.ids.length} contactos siguen cumpliendo los criterios; los datos cambiaron. No se aplicó nada.`);
       }
 
       // Historial: lote + estado anterior de cada contacto, ANTES de modificarlos.
@@ -679,20 +763,25 @@ export const handleAplicarBase = async (params: AplicarBaseParams, userId: strin
       }
 
       let desmarcados = 0;
-      if (plan.modo === 'predictivo') desmarcados = (await tx.ejecutar(SQL_PREDICTIVO_LIMPIAR)).affectedRows;
+      if (plan.modo === 'predictivo' && plan.modoPredictivo === 'reemplazar') desmarcados = (await tx.ejecutar(SQL_PREDICTIVO_LIMPIAR)).affectedRows;
       let actualizados = 0;
       for (const lote_ids of lotes(plan.ids)) {
         const sql = plan.modo === 'normal' ? sqlLiberar(lote_ids.length) : sqlPredictivo(lote_ids.length);
         actualizados += (await tx.ejecutar(sql, [identificador, bancoId, ...lote_ids])).affectedRows;
       }
       let cupos = 0;
-      if (plan.modo === 'normal') cupos = (await tx.ejecutar(SQL_CUPOS_INSERT, [bancoId, identificador])).affectedRows;
+      if (plan.modo === 'normal') {
+        cupos =
+          plan.destino === 'nuevo'
+            ? (await tx.ejecutar(SQL_CUPOS_INSERT, [bancoId, identificador])).affectedRows
+            : (await tx.ejecutar(SQL_CUPOS_INSERT_FALTANTES, [bancoId, identificador, bancoId, identificador])).affectedRows;
+      }
       return { desmarcados, actualizados, cupos, idLote: lote.insertId, historial };
     });
 
     deps.log(
       `[AUDIT] ${JSON.stringify({
-        accion: 'aplicar_base', usuario: userId, id_lote: resultado.idLote, modo: plan.modo, banco: bancoId, identificador,
+        accion: 'aplicar_base', usuario: userId, id_lote: resultado.idLote, modo: plan.modo, destino: plan.destino, modo_predictivo: plan.modoPredictivo, banco: bancoId, identificador,
         registros: plan.ids.length, filas_actualizadas: resultado.actualizados, cupos_creados: resultado.cupos,
         predictivos_desmarcados: resultado.desmarcados, ids_hash: hashIds(plan.ids), primer_id: plan.ids[0], ultimo_id: plan.ids[plan.ids.length - 1]
       })}`
@@ -700,6 +789,8 @@ export const handleAplicarBase = async (params: AplicarBaseParams, userId: strin
     return texto('✅ [MVEVIP MCP] Base liberada:', {
       aplicado: true,
       modo: plan.modo === 'predictivo' ? 'PREDICTIVO' : 'normal',
+      destino: plan.destino ?? undefined,
+      modo_predictivo: plan.modoPredictivo ?? undefined,
       identificador,
       banco: `${plan.banco.id} ${plan.banco.nombre}`,
       id_lote: resultado.idLote,

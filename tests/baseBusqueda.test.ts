@@ -70,6 +70,7 @@ function crearDeps(op: Opciones = {}) {
           return { affectedRows: values.length - 2, insertId: 0 };
         },
         consultar: async (sql) => {
+          if (/AND id_lista IN/.test(sql)) return [{ n: (sql.match(/id_lista IN \(([?,]+)\)/)![1].length + 1) / 2 }]; // guarda: los contactos siguen cumpliendo el filtro
           if (/FROM usuarios/.test(sql)) return [{ n: 39 }];
           if (/predictivo = 1/.test(sql)) return [{ n: 761 }];
           return [{ n: op.cupos ?? 0 }];
@@ -85,7 +86,7 @@ function crearDeps(op: Opciones = {}) {
 }
 
 const payload = (r: { content: Array<{ text: string }> }) => JSON.parse(/```json\n([\s\S]*)\n```/.exec(r.content[0].text)![1]);
-const PARAMS = { fecha_desde: '2026-11-04', fecha_hasta: '2026-11-07' };
+const PARAMS = { fecha_desde: '2026-11-04', fecha_hasta: '2026-11-07', destino: 'nuevo' as const };
 
 test('consulta por defecto: banco 2, rango semiabierto de fecha_alta, 10 dígitos y estados excluidos 7, 10, 26, 27, 30 y 35', () => {
   const f = normalizarFiltro({ mes: 11, anio: 2026 }, CATALOGO, NOW);
@@ -201,7 +202,7 @@ test('fecha y hora de Ecuador (UTC-5) para el historial', () => {
 
 test('aplicar_base (predictivo): desmarca los predictivos, marca estos y NO crea cupos', async () => {
   const t = crearDeps();
-  const pr = { ...PARAMS, para_predictivo: true };
+  const pr = { fecha_desde: '2026-11-04', fecha_hasta: '2026-11-07', para_predictivo: true, modo_predictivo: 'reemplazar' as const };
   const prev = payload(await handleBuscarBase(pr, 'u1', t.deps));
   assert.equal(prev.identificador_nuevo, '2026-11-10 DIN-PREDICTIVO');
   assert.equal(prev.efecto_al_confirmar.predictivos_actuales_que_se_desmarcan, 761);

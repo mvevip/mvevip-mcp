@@ -7,20 +7,21 @@ import { getStore } from '../../deps';
 import { ToolResult } from '../types';
 import { REPORT_TIMEZONE, parseIso, resolveDateRange, todayInTimezone } from './dates';
 import { likePattern } from './asistenciaTool';
+import { Asesor, SQL_ASESORES_TIPO6, cargarUsuarios, etiquetaAsesor, quitarTelefonosRepetidos, rankingAsesores, resolverAsesores } from './baseComun';
 
 /**
  * Herramientas buscar_base / aplicar_base / encerar_cupos.
  *
  * Flujo acordado con el usuario (equivale a su proceso manual con Excel):
  *  1. notas_registros: contactos que llegaron en un rango de fecha_alta (banco 2 = Diners por defecto, teléfono de 10 dígitos,
- *     estados distintos de 7, 10, 27 y 35).
+ *     estados distintos de 7, 10, 26, 27, 30 y 35; un teléfono repetido se libera una sola vez).
  *  2. Asterisk (tabla cdr, por el servicio asterisk-gateway): por defecto se liberan los teléfonos SIN registro de llamadas o con
  *     SUM(billsec) = 0 en el año en curso (el usuario puede ampliar el umbral).
  *  3. Vista previa (solo lectura) con un código de confirmación; solo con ese código se escribe (aplicar_base).
  */
 
 export const BANCO_POR_DEFECTO = 2;
-export const ESTADOS_EXCLUIDOS_POR_DEFECTO = [7, 10, 27, 35];
+export const ESTADOS_EXCLUIDOS_POR_DEFECTO = [7, 10, 26, 27, 30, 35];
 export const MAX_FILAS = 60_000;
 export const LOTE_ACTUALIZACION = 1000;
 export const VIGENCIA_CODIGO_SEG = 30 * 60;
@@ -45,7 +46,18 @@ export interface BaseParams {
   incluir_sin_registro?: boolean;
   para_predictivo?: boolean;
   nombre_identificador?: string;
+  /** 'sin_registro_y_ceros' (por defecto) o 'solo_sin_registro' (solo los #N/A, sin los de 0 segundos). */
+  criterio_llamadas?: 'sin_registro_y_ceros' | 'solo_sin_registro';
+  /** true = incluir en la vista previa el desglose por asesor actual. */
+  ver_asesores?: boolean;
+  /** Solo contactos que hoy tienen estos asesores (ids o nombres; tipo 6 de cualquier estado). Exige con_llamadas. */
+  asesores?: Array<string | number>;
+  /** Con asesores es obligatorio: true = aplicar el criterio de Asterisk; false = todos sus contactos en esos estados, sin Asterisk. */
+  con_llamadas?: boolean;
 }
+
+/** Falta una respuesta del usuario: la herramienta la pide y no busca ni escribe. */
+export class FaltaRespuesta extends Error {}
 export interface AplicarBaseParams extends BaseParams {
   codigo_confirmacion: string;
 }
@@ -63,6 +75,7 @@ export interface FiltroNormalizado {
   identificador: string | null;
   identificadorOriginal: string | null;
   excluirBloq: boolean;
+  asesores: number[] | null;
 }
 
 export interface FilaBase {
@@ -75,6 +88,8 @@ export interface FilaBase {
   estado: number | null;
   estado_descripcion: string | null;
   ciudad: string | null;
+  asignado: number | null;
+  fecha_alta?: unknown;
 }
 
 // ---------------------------------------------------------------------------
@@ -154,7 +169,8 @@ export const normalizarFiltro = (
     ciudad: texto(p.ciudad),
     identificador: texto(p.filtrar_identificador),
     identificadorOriginal: texto(p.filtrar_identificador_original),
-    excluirBloq: Boolean(p.excluir_bloq)
+    excluirBloq: Boolean(p.excluir_bloq),
+    asesores: null
   };
 };
 
@@ -173,6 +189,10 @@ export const buildBaseQuery = (f: FiltroNormalizado): { sql: string; values: Arr
     where += ` AND R.estado NOT IN (${marks(f.estadosExcluir.length)})`;
     values.push(...f.estadosExcluir);
   }
+  if (f.asesores) {
+    where += ` AND R.asignado IN (${marks(f.asesores.length)})`;
+    values.push(...f.asesores);
+  }
   if (f.ciudad) {
     where += ' AND R.ciudad = ?';
     values.push(f.ciudad);
@@ -188,7 +208,7 @@ export const buildBaseQuery = (f: FiltroNormalizado): { sql: string; values: Arr
   if (f.excluirBloq) where += " AND (R.identificador IS NULL OR R.identificador NOT LIKE '%BLOQ%')";
   const sql =
     'SELECT R.id_lista, R.identificador, R.identificadorOriginal, R.documento, R.nombres, R.telefono, R.estado, ' +
-    'E.descripcion AS estado_descripcion, R.ciudad ' +
+    'E.descripcion AS estado_descripcion, R.ciudad, R.asignado, R.fecha_alta ' +
     'FROM notas_registros R LEFT JOIN notas_registros_estados E ON R.estado = E.id_estados ' +
     `WHERE ${where} ORDER BY R.id_lista`;
   return { sql, values };
@@ -214,7 +234,8 @@ export const evaluarLlamadas = (
   filas: FilaBase[],
   llamadas: LlamadasPorTelefono,
   umbral: number,
-  incluirSinRegistro: boolean
+  incluirSinRegistro: boolean,
+  soloSinRegistro = false
 ): Evaluacion => {
   const liberables: Evaluacion['liberables'] = [];
   let sinRegistro = 0;
@@ -228,6 +249,8 @@ export const evaluarLlamadas = (
     if (!info) {
       sinRegistro++;
       if (incluirSinRegistro) liberables.push({ ...f, billsec: null });
+    } else if (soloSinRegistro) {
+      sobre++; // con cualquier registro de llamadas (incluso de 0 s) no se libera
     } else if (info.billsec <= umbral) {
       dentro++;
       liberables.push({ ...f, billsec: info.billsec });
@@ -248,6 +271,20 @@ export const evaluarLlamadas = (
     }
   };
 };
+
+/** Sin consultar Asterisk (con_llamadas=false): se liberan todos los contactos encontrados. */
+export const evaluarSinLlamadas = (filas: FilaBase[]): Evaluacion => ({
+  liberables: filas.map((f) => ({ ...f, billsec: null })),
+  stats: {
+    encontrados_en_notas: filas.length,
+    telefonos_unicos: new Set(filas.map((f) => f.telefono)).size,
+    telefonos_fuera_de_formato: 0,
+    sin_registro_de_llamadas: 0,
+    con_llamadas_dentro_del_umbral: 0,
+    con_llamadas_sobre_el_umbral: 0,
+    a_liberar: filas.length
+  }
+});
 
 /** AAAA-MM-DD SIGLA-cantidad (o SIGLA-PREDICTIVO). Si el usuario da un nombre, se respeta tal cual. */
 export const construirIdentificador = (o: {
@@ -342,6 +379,11 @@ interface Plan {
   filtro: FiltroNormalizado;
   banco: { id: number; nombre: string; prefijo: string | null };
   asterisk: { desde: string; hasta: string; billsec_max: number; incluir_sin_registro: boolean };
+  conLlamadas: boolean;
+  criterio: 'sin_registro_y_ceros' | 'solo_sin_registro';
+  asesoresSel: Asesor[];
+  porAsesor: Asesor[] | null;
+  repetidas: number;
   evaluacion: Evaluacion;
   ids: number[];
   identificador: string | null;
@@ -357,6 +399,19 @@ interface Plan {
 export const numero = (v: unknown) => Number((v as any) ?? 0) || 0;
 
 const calcularPlan = async (p: BaseParams, userId: string, deps: BaseDeps): Promise<Plan> => {
+  const hayAsesores = Boolean(p.asesores?.length);
+  if (hayAsesores && p.con_llamadas === undefined) {
+    throw new FaltaRespuesta(
+      'Con asesores hay que decidir si se tienen en cuenta las llamadas. Pregunte al usuario y vuelva a llamar con con_llamadas: ' +
+        'true = solo los contactos de esos asesores que cumplan el criterio de Asterisk (por defecto sin registro o 0 s); ' +
+        'false = todos los contactos de esos asesores en los estados indicados, sin consultar Asterisk.'
+    );
+  }
+  const conLlamadas = p.con_llamadas ?? true;
+  if (!conLlamadas && !hayAsesores) throw new Error('con_llamadas=false solo se permite junto con asesores (sin Asterisk y sin asesores se liberaría todo el rango).');
+  const criterio = p.criterio_llamadas ?? 'sin_registro_y_ceros';
+  if (criterio === 'solo_sin_registro' && (p.billsec_max ?? 0) > 0) throw new Error('billsec_max no aplica con criterio_llamadas="solo_sin_registro" (solo se liberan los teléfonos sin ningún registro).');
+  if (criterio === 'solo_sin_registro' && p.incluir_sin_registro === false) throw new Error('criterio_llamadas="solo_sin_registro" contradice incluir_sin_registro=false.');
   const ahora = deps.ahora();
   const hoy = todayInTimezone(ahora);
   const bancoId = p.banco ?? BANCO_POR_DEFECTO;
@@ -369,27 +424,46 @@ const calcularPlan = async (p: BaseParams, userId: string, deps: BaseDeps): Prom
   const banco = { id: Number(b.id_banco), nombre: String(b.banco ?? ''), prefijo: b.prefijo ? String(b.prefijo).trim() || null : null };
 
   const filtro = normalizarFiltro(p, cat.rows, ahora);
+  let asesoresSel: Asesor[] = [];
+  if (hayAsesores) {
+    const us = await deps.consultar(SQL_ASESORES_TIPO6, [], 5000);
+    const lista = us.rows.map((x: any) => ({
+      id: Number(x.id_usuario),
+      nombre: etiquetaAsesor(Number(x.id_usuario), { nombres: x.nombres, tipo: x.tipo, estado: x.estado }),
+      cantidad: 0
+    }));
+    asesoresSel = resolverAsesores(p.asesores!, lista, 'los asesores tipo 6');
+    filtro.asesores = asesoresSel.map((a) => a.id).sort((x, y) => x - y);
+  }
   const q = buildBaseQuery(filtro);
   const notas = await deps.consultar(q.sql, q.values, MAX_FILAS);
   if (notas.truncated || notas.rows.length > MAX_FILAS) {
     throw new Error(`Hay más de ${MAX_FILAS} registros en ese filtro. Acorte el rango de fechas.`);
   }
-  const filas = notas.rows as FilaBase[];
+  const unicas = quitarTelefonosRepetidos(notas.rows as FilaBase[]);
+  const filas = unicas.filas;
 
   const asterisk = {
     desde: p.asterisk_desde ?? `${hoy.slice(0, 4)}-01-01`,
     hasta: p.asterisk_hasta ?? hoy,
-    billsec_max: p.billsec_max ?? 0,
+    billsec_max: criterio === 'solo_sin_registro' ? 0 : p.billsec_max ?? 0,
     incluir_sin_registro: p.incluir_sin_registro ?? true
   };
-  parseIso(asterisk.desde);
-  parseIso(asterisk.hasta);
-  if (asterisk.desde > asterisk.hasta) throw new Error('asterisk_desde no puede ser posterior a asterisk_hasta.');
-
-  const telefonos = [...new Set(filas.map((f) => f.telefono).filter(esTelefonoConsultable))];
-  const llamadas: LlamadasPorTelefono = telefonos.length ? await deps.llamadas(telefonos, asterisk.desde, asterisk.hasta) : new Map();
-  const evaluacion = evaluarLlamadas(filas, llamadas, asterisk.billsec_max, asterisk.incluir_sin_registro);
+  let evaluacion: Evaluacion;
+  if (conLlamadas) {
+    parseIso(asterisk.desde);
+    parseIso(asterisk.hasta);
+    if (asterisk.desde > asterisk.hasta) throw new Error('asterisk_desde no puede ser posterior a asterisk_hasta.');
+    const telefonos = [...new Set(filas.map((f) => f.telefono).filter(esTelefonoConsultable))];
+    const llamadas: LlamadasPorTelefono = telefonos.length ? await deps.llamadas(telefonos, asterisk.desde, asterisk.hasta) : new Map();
+    evaluacion = evaluarLlamadas(filas, llamadas, asterisk.billsec_max, asterisk.incluir_sin_registro, criterio === 'solo_sin_registro');
+  } else {
+    evaluacion = evaluarSinLlamadas(filas);
+  }
   const ids = evaluacion.liberables.map((f) => Number(f.id_lista));
+  const porAsesor = p.ver_asesores
+    ? rankingAsesores(evaluacion.liberables, await cargarUsuarios(evaluacion.liberables.map((f) => Number(f.asignado ?? 0)), deps))
+    : null;
 
   const modo: Plan['modo'] = p.para_predictivo ? 'predictivo' : 'normal';
   const bloqueos: string[] = [];
@@ -443,19 +517,23 @@ const calcularPlan = async (p: BaseParams, userId: string, deps: BaseDeps): Prom
       `${evaluacion.stats.telefonos_fuera_de_formato} registros tienen teléfono que no empieza en 0 o no son 10 dígitos: no se pueden buscar en Asterisk y cuentan como "sin registro de llamadas".`
     );
   }
-  if (!asterisk.incluir_sin_registro) advertencias.push('Se excluyen los teléfonos sin registro de llamadas (incluir_sin_registro=false).');
+  if (conLlamadas && !asterisk.incluir_sin_registro) advertencias.push('Se excluyen los teléfonos sin registro de llamadas (incluir_sin_registro=false).');
+  if (!conLlamadas) advertencias.push('Sin consultar Asterisk: se liberan TODOS los contactos de esos asesores en los estados indicados, sin importar sus llamadas.');
+  if (unicas.repetidas > 0) advertencias.push(`${unicas.repetidas} filas tenían un teléfono repetido: se libera una sola vez (la de fecha de alta más reciente).`);
 
   const firma = {
     u: userId,
     m: modo,
     f: filtro,
     a: asterisk,
+    cl: conLlamadas,
+    cr: criterio,
     n: identificador,
     h: hashIds(ids),
     c: ids.length
   };
   return {
-    modo, hoy, filtro, banco, asterisk, evaluacion, ids, identificador, usuariosConCupo, cuposExistentes,
+    modo, hoy, filtro, banco, asterisk, conLlamadas, criterio, asesoresSel, porAsesor, repetidas: unicas.repetidas, evaluacion, ids, identificador, usuariosConCupo, cuposExistentes,
     registrosConEseIdentificador, predictivosActuales, bloqueos, advertencias, firma
   };
 };
@@ -473,12 +551,18 @@ const resumenPlan = (plan: Plan) => {
       ciudad: plan.filtro.ciudad ?? 'todas',
       identificador: plan.filtro.identificador ?? 'todos',
       identificador_original_contiene: plan.filtro.identificadorOriginal ?? undefined,
-      excluir_bloq: plan.filtro.excluirBloq || undefined
+      excluir_bloq: plan.filtro.excluirBloq || undefined,
+      asesores: plan.asesoresSel.length ? plan.asesoresSel.map((a) => ({ id: a.id, nombre: a.nombre })) : undefined
     },
-    asterisk: {
-      rango_llamadas: `${plan.asterisk.desde} a ${plan.asterisk.hasta}`,
-      criterio: `${plan.asterisk.incluir_sin_registro ? 'sin registro de llamadas o ' : ''}tiempo hablado (billsec) total <= ${plan.asterisk.billsec_max} s`
-    },
+    asterisk: plan.conLlamadas
+      ? {
+          rango_llamadas: `${plan.asterisk.desde} a ${plan.asterisk.hasta}`,
+          criterio:
+            plan.criterio === 'solo_sin_registro'
+              ? 'solo teléfonos SIN ningún registro de llamadas (los que tienen 0 s hablados NO se liberan)'
+              : `${plan.asterisk.incluir_sin_registro ? 'sin registro de llamadas o ' : ''}tiempo hablado (billsec) total <= ${plan.asterisk.billsec_max} s`
+        }
+      : { consulta: 'No se consulta Asterisk (con_llamadas=false)' },
     resultado: plan.evaluacion.stats,
     identificador_nuevo: plan.identificador,
     efecto_al_confirmar:
@@ -497,7 +581,8 @@ const resumenPlan = (plan: Plan) => {
       por_estado: contar(lib, 'estado_descripcion', 15),
       por_identificador_original: contar(lib, 'identificadorOriginal', 15),
       por_identificador_actual: contar(lib, 'identificador', 10),
-      por_ciudad: contar(lib, 'ciudad', 10)
+      por_ciudad: contar(lib, 'ciudad', 10),
+      por_asesor_actual: plan.porAsesor ? plan.porAsesor.map((a) => ({ id: a.id, asesor: a.nombre, cantidad: a.cantidad })) : undefined
     },
     muestra: lib.slice(0, 10).map((f) => ({
       id_lista: f.id_lista,
@@ -540,6 +625,9 @@ export const handleBuscarBase = async (params: BaseParams, userId: string, deps:
     const plan = await calcularPlan(params, userId, deps);
     return texto('🔎 [MVEVIP MCP] Vista previa de base a liberar (NO se ha modificado nada):', vistaPrevia(plan, deps));
   } catch (error: any) {
+    if (error instanceof FaltaRespuesta) {
+      return texto('❓ [MVEVIP MCP] Falta una respuesta del usuario (no se buscó nada):', { falta_respuesta: 'con_llamadas', pregunta: error.message });
+    }
     return falla(`No se pudo preparar la búsqueda de base: ${error?.message || String(error)}`);
   }
 };
@@ -562,7 +650,9 @@ export const handleAplicarBase = async (params: AplicarBaseParams, userId: strin
 
     const usuario = await deps.usuarioMcp(userId);
     const fechaHora = fechaHoraEcuador(deps.ahora());
-    const filtrosJson = JSON.stringify({ filtro: plan.filtro, asterisk: plan.asterisk, para_predictivo: plan.modo === 'predictivo' });
+    const filtrosJson = JSON.stringify({
+      filtro: plan.filtro, asterisk: plan.asterisk, con_llamadas: plan.conLlamadas, criterio_llamadas: plan.criterio, para_predictivo: plan.modo === 'predictivo'
+    });
 
     const resultado = await deps.transaccion(async (tx) => {
       let cuposEsperados: number | null = null;

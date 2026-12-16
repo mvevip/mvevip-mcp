@@ -87,11 +87,11 @@ function crearDeps(op: Opciones = {}) {
 const payload = (r: { content: Array<{ text: string }> }) => JSON.parse(/```json\n([\s\S]*)\n```/.exec(r.content[0].text)![1]);
 const PARAMS = { fecha_desde: '2026-11-04', fecha_hasta: '2026-11-07' };
 
-test('consulta por defecto: banco 2, rango semiabierto de fecha_alta, 10 dígitos y estados excluidos 7, 10, 27 y 35', () => {
+test('consulta por defecto: banco 2, rango semiabierto de fecha_alta, 10 dígitos y estados excluidos 7, 10, 26, 27, 30 y 35', () => {
   const f = normalizarFiltro({ mes: 11, anio: 2026 }, CATALOGO, NOW);
   const q = buildBaseQuery(f);
-  assert.match(q.sql, /WHERE R\.banco = \? AND R\.fecha_alta >= \? AND R\.fecha_alta < \? AND LENGTH\(R\.telefono\) = 10 AND R\.estado NOT IN \(\?,\?,\?,\?\)/);
-  assert.deepEqual(q.values, [2, '2026-11-01 00:00:00', '2026-12-01 00:00:00', 7, 10, 27, 35]);
+  assert.match(q.sql, /WHERE R\.banco = \? AND R\.fecha_alta >= \? AND R\.fecha_alta < \? AND LENGTH\(R\.telefono\) = 10 AND R\.estado NOT IN \(\?,\?,\?,\?,\?,\?\)/);
+  assert.deepEqual(q.values, [2, '2026-11-01 00:00:00', '2026-12-01 00:00:00', 7, 10, 26, 27, 30, 35]);
   assert.doesNotThrow(() => validateReadOnlySql(q.sql));
 });
 

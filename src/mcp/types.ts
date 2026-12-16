@@ -109,6 +109,10 @@ const BaseShape = {
   incluir_sin_registro: z.boolean().optional(),
   para_predictivo: z.boolean().optional(),
   nombre_identificador: z.string().max(100).optional(),
+  criterio_llamadas: z.enum(['sin_registro_y_ceros', 'solo_sin_registro']).optional(),
+  ver_asesores: z.boolean().optional(),
+  asesores: z.array(z.union([z.string().min(1).max(80), z.number().int().min(1).max(10000000)])).max(100).optional(),
+  con_llamadas: z.boolean().optional(),
 };
 export const BuscarBaseInputSchema = z.object(BaseShape);
 export const AplicarBaseInputSchema = z.object({ ...BaseShape, codigo_confirmacion: z.string().min(10).max(80) });

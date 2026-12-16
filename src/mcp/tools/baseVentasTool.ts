@@ -4,6 +4,12 @@ import {
   BANCO_POR_DEFECTO, BaseDeps, MAX_FILAS, SQL_CONTAR_CUPOS_USUARIOS, SQL_CUPOS_INSERT, SQL_LOTE_INSERT, defaultDeps, falla, fechaHoraEcuador,
   generarCodigo, hashIds, lotes, numero, resolverEstados, sqlHistorial, sqlLiberar, texto, validarCodigo, construirIdentificador
 } from './baseTool';
+import {
+  Asesor, SQL_CUPOS_FALTANTES_CONTAR, SQL_CUPOS_INSERT_FALTANTES, cargarUsuarios, contarPor as contarGenerico, etiquetaAsesor, quitarTelefonosRepetidos,
+  rankingAsesores, resolverAsesores
+} from './baseComun';
+export { SQL_CUPOS_FALTANTES_CONTAR, SQL_CUPOS_INSERT_FALTANTES, etiquetaAsesor, quitarTelefonosRepetidos, rankingAsesores, resolverAsesores };
+export type { Asesor };
 
 /**
  * Herramientas buscar_base_por_ventas / aplicar_base_por_ventas (16-dic-2026).
@@ -74,14 +80,6 @@ export const buildContactosQuery = (o: { banco: number; desde: string; hastaExcl
   return { sql, values: [o.banco, `${o.desde} 00:00:00`, `${o.hastaExclusivo} 00:00:00`, ...o.estados, ...o.bases] as Array<string | number> };
 };
 
-export const sqlUsuarios = (n: number) => `SELECT id_usuario, nombres, tipo, estado FROM usuarios WHERE id_usuario IN (${marcas(n)})`;
-export const SQL_CUPOS_FALTANTES_CONTAR =
-  'SELECT COUNT(*) AS n FROM usuarios U WHERE U.tipo = 6 AND U.estado = 0 AND NOT EXISTS ' +
-  '(SELECT 1 FROM notas_registros_cupos C WHERE C.id_usuario = U.id_usuario AND C.id_banco = ? AND C.id_identificador = ?)';
-export const SQL_CUPOS_INSERT_FALTANTES =
-  'INSERT INTO notas_registros_cupos (id_usuario, id_banco, id_identificador, cupo) SELECT U.id_usuario, ?, ?, 0 FROM usuarios U ' +
-  'WHERE U.tipo = 6 AND U.estado = 0 AND NOT EXISTS ' +
-  '(SELECT 1 FROM notas_registros_cupos C WHERE C.id_usuario = U.id_usuario AND C.id_banco = ? AND C.id_identificador = ?)';
 /** Guarda dentro de la transacción: todo lo que se va a liberar sigue en las bases, estados y asesores elegidos (nunca una venta). */
 export const sqlGuardia = (nIds: number, nBases: number, nEstados: number, nAsesores: number) =>
   `SELECT COUNT(*) AS n FROM notas_registros WHERE banco = ? AND id_lista IN (${marcas(nIds)}) AND estado IN (${marcas(nEstados)}) ` +
@@ -90,8 +88,6 @@ export const sqlGuardia = (nIds: number, nBases: number, nEstados: number, nAses
 // ---------------------------------------------------------------------------
 // Funciones puras
 // ---------------------------------------------------------------------------
-const sinAcentos = (s: string) => s.normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/\s+/g, ' ').trim().toLowerCase();
-
 export const resolverEstadosVentas = (
   lista: Array<string | number> | undefined,
   catalogo: Array<{ id_estados: number; descripcion: string | null }>
@@ -117,81 +113,7 @@ export interface FilaContacto {
   estado_descripcion: string | null;
 }
 
-const marcaTiempo = (v: unknown): number => {
-  if (v instanceof Date) return v.getTime();
-  const t = Date.parse(String(v ?? '').replace(' ', 'T'));
-  return Number.isFinite(t) ? t : 0;
-};
-
-/** Un teléfono repetido se libera una sola vez: se conserva la fila con fecha_alta más reciente (a igualdad, el id_lista mayor). */
-export const quitarTelefonosRepetidos = (filas: FilaContacto[]): { filas: FilaContacto[]; repetidas: number } => {
-  const mejor = new Map<string, FilaContacto>();
-  for (const f of filas) {
-    const k = String(f.telefono);
-    const a = mejor.get(k);
-    if (!a || marcaTiempo(f.fecha_alta) > marcaTiempo(a.fecha_alta) || (marcaTiempo(f.fecha_alta) === marcaTiempo(a.fecha_alta) && f.id_lista > a.id_lista)) {
-      mejor.set(k, f);
-    }
-  }
-  const filasUnicas = [...mejor.values()].sort((x, y) => x.id_lista - y.id_lista);
-  return { filas: filasUnicas, repetidas: filas.length - filasUnicas.length };
-};
-
-export interface Asesor {
-  id: number;
-  nombre: string;
-  cantidad: number;
-}
-
-export const etiquetaAsesor = (id: number, u: { nombres: string | null; tipo: number | null; estado: number | null } | undefined): string => {
-  if (!id) return 'SIN ASESOR (asignado = 0)';
-  if (!u) return `USUARIO INEXISTENTE (id ${id})`;
-  const nombre = String(u.nombres ?? '').trim() || `id ${id}`;
-  if (numero(u.tipo) !== 6) return `${nombre} (no es asesor, tipo ${numero(u.tipo)})`;
-  if (numero(u.estado) !== 0) return `${nombre} (asesor INACTIVO)`;
-  return nombre;
-};
-
-export const rankingAsesores = (
-  filas: FilaContacto[],
-  usuarios: Map<number, { nombres: string | null; tipo: number | null; estado: number | null }>
-): Asesor[] => {
-  const m = new Map<number, number>();
-  for (const f of filas) {
-    const id = numero(f.asignado);
-    m.set(id, (m.get(id) ?? 0) + 1);
-  }
-  return [...m.entries()]
-    .map(([id, cantidad]) => ({ id, cantidad, nombre: etiquetaAsesor(id, usuarios.get(id)) }))
-    .sort((a, b) => b.cantidad - a.cantidad || a.nombre.localeCompare(b.nombre));
-};
-
-/** Resuelve la selección del usuario (ids o nombres, parcial y sin acentos) contra el ranking. Ambiguo o desconocido = error. */
-export const resolverAsesores = (pedidos: Array<string | number>, ranking: Asesor[]): Asesor[] => {
-  const out: Asesor[] = [];
-  const problemas: string[] = [];
-  for (const p of pedidos) {
-    const t = String(p).trim();
-    let hallados: Asesor[];
-    if (/^\d+$/.test(t)) hallados = ranking.filter((a) => a.id === Number(t));
-    else {
-      const palabras = sinAcentos(t).split(' ').filter(Boolean);
-      hallados = palabras.length ? ranking.filter((a) => palabras.every((w) => sinAcentos(a.nombre).includes(w))) : [];
-    }
-    if (hallados.length === 1) {
-      if (!out.some((a) => a.id === hallados[0].id)) out.push(hallados[0]);
-    } else if (!hallados.length) problemas.push(`"${t}" no está en el ranking de asesores`);
-    else problemas.push(`"${t}" es ambiguo: ${hallados.map((a) => `${a.nombre} (id ${a.id})`).join('; ')}`);
-  }
-  if (problemas.length) throw new Error(`${problemas.join('. ')}. Indique el id o el nombre completo.`);
-  return out;
-};
-
-const contarPor = (filas: FilaContacto[], clave: (f: FilaContacto) => string) => {
-  const m = new Map<string, number>();
-  for (const f of filas) m.set(clave(f), (m.get(clave(f)) ?? 0) + 1);
-  return [...m.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(([valor, cantidad]) => ({ valor, cantidad }));
-};
+const contarPor = (filas: FilaContacto[], clave: (f: FilaContacto) => string) => contarGenerico(filas, clave);
 
 const redondear = (n: number) => Math.round(n * 100) / 100;
 
@@ -268,12 +190,7 @@ const leerContactos = async (c: Contexto, bases: string[], deps: BaseDeps) => {
   const r = await deps.consultar(q.sql, q.values, MAX_FILAS);
   if (r.truncated || r.rows.length > MAX_FILAS) throw new Error(`Hay más de ${MAX_FILAS} registros con esos filtros. Acorte el rango de fechas o elija menos bases.`);
   const unicos = quitarTelefonosRepetidos(r.rows as FilaContacto[]);
-  const ids = [...new Set(unicos.filas.map((f) => numero(f.asignado)).filter((id) => id > 0))];
-  const usuarios = new Map<number, { nombres: string | null; tipo: number | null; estado: number | null }>();
-  for (const parte of lotes(ids, 500)) {
-    const u = await deps.consultar(sqlUsuarios(parte.length), parte, 500);
-    for (const x of u.rows) usuarios.set(Number(x.id_usuario), { nombres: x.nombres, tipo: x.tipo, estado: x.estado });
-  }
+  const usuarios = await cargarUsuarios(unicos.filas.map((f) => numero(f.asignado)), deps);
   return { filas: unicos.filas, repetidas: unicos.repetidas, ranking: rankingAsesores(unicos.filas, usuarios) };
 };
 

@@ -1,4 +1,4 @@
-# ESTADO DEL PROYECTO — mvevip-mcp (actualizado 24-nov-2026)
+# ESTADO DEL PROYECTO — mvevip-mcp (actualizado 16-dic-2026)
 
 Servidor MCP remoto (TypeScript/Express/MySQL) para que Claude y ChatGPT consulten reportes de MVEVIP (ventas, cuadro de ventas,
 requerimientos, asistencia, validación de cruces de ventas y liberación de base). Solo lo usan administradores de la empresa con correo `@mvevip.com`.
@@ -84,5 +84,16 @@ Cruza los débitos del CSV de liquidaciones del banco con `mve_tarjetas_procesam
 - **Por revisar con el banco/ventas (casos reales):** Mastercard julio: débito 465,50 (vale 792680, lote 2641730, tarjeta 4014) de una venta de 500 del 3-jun que no tiene DEBITO registrado en procesamientos.
 - **Seguridad (avisada al usuario, sin respuesta):** el repo del cruce tiene el token de la API y la contraseña de la base escritos en archivos versionados (`front.html`, `proceso.html`, `plan.md`); conviene rotarlos y moverlos a `.env`.
 
+## EN DISEÑO (16-dic): búsqueda de base por ventas (`buscar_base_por_ventas` + `aplicar_base_por_ventas`)
+Lógica nueva, aparte de `buscar_base`/`aplicar_base` (que no cambian; el ajuste del plan del 10-dic se hará después, apoyándose en esto). Acordado con el usuario:
+- **Vista `bases`:** ranking de `identificadorOriginal` con ventas (`estado=7` fijo, no modificable) en el rango de `fecha_alta`; banco 2 por defecto (cambiable); `LENGTH(telefono)=10`. Métricas: ventas, % del total, contactos totales, tasa de venta, disponibles con los estados por defecto, asesores distintos; orden y filtros (mínimo de ventas, mejores N). Se elige por número de lista.
+- **Vista `asesores`:** sobre las bases elegidas, mismo rango, estados a pedir (por defecto 2 y 3; por nombre o id). **Prohibidos siempre: 7, 10 y 27.** Ranking del asesor actual (LEFT JOIN: «usuario inexistente», «no es asesor», inactivos). Teléfono repetido = se libera una sola vez (se conserva la fila de `fecha_alta` más reciente; pendiente de confirmar).
+- **Vista `resumen`:** total exacto a reasignar con desglose y código de confirmación (30 min); tope 60 000 filas.
+- **`aplicar_base_por_ventas`:** misma escritura que `aplicar_base` en modo normal (sin Asterisk, sin predictivo): `asignado=0, estado=0, observaciones=''`, identificador nuevo (`AAAA-MM-DD SIGLA-cantidad` o el dado) o existente (cupos en 0 solo los que falten), historial en `mcp_base_lotes`/`mcp_base_historial`, dos pasos.
+- No importa que el teléfono ya tenga una venta en otro registro. Sin casillas desde el servidor: lista numerada y selección por números o criterios.
+- Estado: **paso 1 (scripts de verificación de solo lectura) entregado al usuario**; falta que los ejecute y pegue resultados (comparar con sus Excel de noviembre: 145 ventas, 1 170 contactos). Posible `GRANT` nuevo: `SELECT (identificadorOriginal, fecha_alta)` en `notas_registros` para `mcp_base`.
+
 ## SIGUIENTE PASO (para retomar)
 `debitos_interdin` está desplegada (despliegue #25). El 26-nov el usuario pidió que sus respuestas se entiendan sin conocer los códigos: el ajuste (nombres, explicaciones, qué hacer, frase «qué pasó», contexto de las dos fuentes; 206 pruebas) está en la rama `claude/awesome-clarke-ghscbn` **sin PR ni despliegue**. Siguiente: el usuario pide «crea el PR y despliega» y vuelve a probar en el chat (quitar y volver a agregar el conector). Pendientes en espera, sin tocar: resultados de la prueba de `pagos_facturacion` por otra persona, `saldo_cliente` (punto 7 de PENDIENTES), y rotar el token de la API y la contraseña de la base expuestos en el repo del cruce.
+
+**ACTUALIZACIÓN 16-dic:** el despliegue #26 (PR #24, `debitos_interdin` con textos claros) ya salió el 26-nov (`main` = `345e5b7`); falta que el usuario lo pruebe. El siguiente paso real es la sección «EN DISEÑO (16-dic)» de arriba; el ajuste de `buscar_base`/`aplicar_base` del 10-dic (rama `claude/tender-lovelace-h8bwtb`, solo plan) queda para después. Ramas remotas hoy: `main`, `awesome-clarke-ghscbn`, `intelligent-ritchie-gngbib`, `tender-lovelace-h8bwtb` y la de esta sesión.

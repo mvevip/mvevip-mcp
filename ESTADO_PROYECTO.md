@@ -1,4 +1,4 @@
-# ESTADO DEL PROYECTO — mvevip-mcp (actualizado 24-nov-2026)
+# ESTADO DEL PROYECTO — mvevip-mcp (actualizado 16-dic-2026)
 
 Servidor MCP remoto (TypeScript/Express/MySQL) para que Claude y ChatGPT consulten reportes de MVEVIP (ventas, cuadro de ventas,
 requerimientos, asistencia, validación de cruces de ventas y liberación de base). Solo lo usan administradores de la empresa con correo `@mvevip.com`.
@@ -84,5 +84,10 @@ Cruza los débitos del CSV de liquidaciones del banco con `mve_tarjetas_procesam
 - **Por revisar con el banco/ventas (casos reales):** Mastercard julio: débito 465,50 (vale 792680, lote 2641730, tarjeta 4014) de una venta de 500 del 3-jun que no tiene DEBITO registrado en procesamientos.
 - **Seguridad (avisada al usuario, sin respuesta):** el repo del cruce tiene el token de la API y la contraseña de la base escritos en archivos versionados (`front.html`, `proceso.html`, `plan.md`); conviene rotarlos y moverlos a `.env`.
 
+## EN PRUEBA LOCAL (16-dic): búsqueda de base por ventas (`buscar_base_por_ventas` + `aplicar_base_por_ventas`) — **sin PR ni despliegue**
+Implementadas en `src/mcp/tools/baseVentasTool.ts` (esquemas en `src/mcp/types.ts`, despacho y definiciones en `src/index.ts`, 18 herramientas). Diseño, reglas acordadas y cifras reales: `MEMORIA.md` sección 4. Resumen: ranking de bases por ventas (estado 7 fijo) → bases elegidas → asesores actuales → total y código → aplicar (misma escritura que `aplicar_base`, solo modo normal, destino nuevo o existente). Estados que nunca se liberan: 7, 10, 26, 27, 30, 35. `GRANT SELECT (identificadorOriginal)` para `mcp_base` **aplicado el 16-dic**. 225 pruebas (`tests/baseVentas.test.ts` reproduce 147 ventas, 23 bases, 197 contactos y 25 asesores), typecheck, build, paquete y `npm audit` en 0.
+
 ## SIGUIENTE PASO (para retomar)
 `debitos_interdin` está desplegada (despliegue #25). El 26-nov el usuario pidió que sus respuestas se entiendan sin conocer los códigos: el ajuste (nombres, explicaciones, qué hacer, frase «qué pasó», contexto de las dos fuentes; 206 pruebas) está en la rama `claude/awesome-clarke-ghscbn` **sin PR ni despliegue**. Siguiente: el usuario pide «crea el PR y despliega» y vuelve a probar en el chat (quitar y volver a agregar el conector). Pendientes en espera, sin tocar: resultados de la prueba de `pagos_facturacion` por otra persona, `saldo_cliente` (punto 7 de PENDIENTES), y rotar el token de la API y la contraseña de la base expuestos en el repo del cruce.
+
+**ACTUALIZACIÓN 16-dic:** el despliegue #26 (PR #24, `debitos_interdin` con textos claros) ya salió el 26-nov (`main` = `345e5b7`); falta que el usuario lo pruebe. El siguiente paso real es la sección «EN PRUEBA LOCAL (16-dic)» de arriba: el usuario dice «crea el PR y despliega» y prueba en el chat con noviembre (quitar y volver a agregar el conector); el ajuste de `buscar_base`/`aplicar_base` del 10-dic (rama `claude/tender-lovelace-h8bwtb`, solo plan) queda para después. Ramas remotas hoy: `main`, `awesome-clarke-ghscbn`, `intelligent-ritchie-gngbib`, `tender-lovelace-h8bwtb` y la de esta sesión.

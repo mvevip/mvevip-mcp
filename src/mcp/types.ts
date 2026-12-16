@@ -112,6 +112,24 @@ const BaseShape = {
 };
 export const BuscarBaseInputSchema = z.object(BaseShape);
 export const AplicarBaseInputSchema = z.object({ ...BaseShape, codigo_confirmacion: z.string().min(10).max(80) });
+const VentasShape = {
+  mes: z.number().int().min(1).max(12).optional(),
+  anio: z.number().int().min(2000).max(2100).optional(),
+  fecha_desde: IsoDate.optional(),
+  fecha_hasta: IsoDate.optional(),
+  banco: z.number().int().min(1).max(100000).optional(),
+  estados: z.array(EstadoRef).max(30).optional(),
+  orden: z.enum(['ventas', 'tasa', 'disponibles']).optional(),
+  minimo_ventas: z.number().int().min(1).max(100000).optional(),
+  limite: z.number().int().min(1).max(200).optional(),
+  bases: z.array(z.string().min(1).max(100)).max(100).optional(),
+  asesores: z.array(z.union([z.string().min(1).max(80), z.number().int().min(0).max(10000000)])).max(100).optional(),
+  destino: z.enum(['nuevo', 'existente']).optional(),
+  nombre_identificador: z.string().max(100).optional(),
+  identificador_existente: z.string().max(100).optional(),
+};
+export const BuscarBasePorVentasInputSchema = z.object({ vista: z.enum(['bases', 'asesores', 'resumen']), ...VentasShape });
+export const AplicarBasePorVentasInputSchema = z.object({ ...VentasShape, vista: z.enum(['bases', 'asesores', 'resumen']).optional(), codigo_confirmacion: z.string().min(10).max(80) });
 export const EncerarCuposInputSchema = z.object({ codigo_confirmacion: z.string().min(10).max(80).optional() });
 
 export const EncontrarContactoInputSchema = z.object({

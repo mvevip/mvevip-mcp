@@ -26,6 +26,8 @@ import {
   ValidarCruceVentasInputSchema,
   BuscarBaseInputSchema,
   AplicarBaseInputSchema,
+  BuscarBasePorVentasInputSchema,
+  AplicarBasePorVentasInputSchema,
   EncerarCuposInputSchema,
   AsignarBaseUsuarioInputSchema,
   EncerarCupoUsuarioInputSchema,
@@ -40,6 +42,7 @@ import { handleSalesReport } from './mcp/tools/salesReportTool';
 import { handleCuadro } from './mcp/tools/cuadroTool';
 import { handleRequerimientos } from './mcp/tools/requerimientosTool';
 import { handleBuscarBase, handleAplicarBase, handleEncerarCupos } from './mcp/tools/baseTool';
+import { handleBuscarBasePorVentas, handleAplicarBasePorVentas } from './mcp/tools/baseVentasTool';
 import { handleAsignarBaseUsuario, handleEncerarCupoUsuario } from './mcp/tools/cuposTool';
 import { handleHistorialBase } from './mcp/tools/historialBaseTool';
 import { handlePagosFacturacion } from './mcp/tools/pagosFacturacionTool';
@@ -502,6 +505,23 @@ const BASE_PROPS = {
   nombre_identificador: { type: 'string', description: 'Nombre del identificador nuevo si el usuario lo dio (se respeta tal cual). Si no, se genera: fecha de hoy (Ecuador) + sigla del banco + cantidad liberada (ej: "2026-11-10 DIN-1000").' }
 };
 
+const VENTAS_PROPS = {
+  mes: BASE_PROPS.mes,
+  anio: BASE_PROPS.anio,
+  fecha_desde: BASE_PROPS.fecha_desde,
+  fecha_hasta: BASE_PROPS.fecha_hasta,
+  banco: BASE_PROPS.banco,
+  estados: { type: 'array', items: { type: ['string', 'number'] }, description: 'Estados de los contactos a liberar, por nombre o id (ej: ["No Contesta", "Apagado", "No interesado"]). Por defecto 2 (No Contesta) y 3 (Apagado). NUNCA se permiten 7 Venta Realizada, 10 Bloqueado, 26 Venta Anterior, 27 Detener Contacto, 30 Ventas Sin Cupo ni 35 Pendiente Habilitación (la herramienta rechaza el pedido). En la vista "bases" definen la columna "disponibles".' },
+  orden: { type: 'string', enum: ['ventas', 'tasa', 'disponibles'], description: 'Solo vista "bases": orden del ranking. Por defecto ventas.' },
+  minimo_ventas: { type: 'number', description: 'Solo vista "bases": mostrar solo las bases con al menos estas ventas.' },
+  limite: { type: 'number', description: 'Solo vista "bases": cuántas bases mostrar (por defecto 40, máximo 200).' },
+  bases: { type: 'array', items: { type: 'string' }, description: 'Bases elegidas por el usuario: identificadorOriginal EXACTOS tal como salen en la columna "base" de la vista "bases" (ej: "2026-11-17 VIS-1244"). Si el usuario eligió por número, convierta cada número al nombre de esa fila.' },
+  asesores: { type: 'array', items: { type: ['string', 'number'] }, description: 'Asesores elegidos de la vista "asesores": ids (preferible) o nombres. El id 0 son los contactos sin asesor.' },
+  destino: { type: 'string', enum: ['nuevo', 'existente'], description: 'Dónde quedan los contactos liberados. SIEMPRE pregúntelo al usuario: "nuevo" = identificador nuevo (se crean los cupos en 0 para los asesores activos); "existente" = se agregan a un identificador que ya existe (se crean en 0 solo los cupos que falten).' },
+  nombre_identificador: { type: 'string', description: 'Solo destino "nuevo": nombre del identificador si el usuario lo dio. Si no, se genera: fecha de hoy (Ecuador) + sigla del banco + cantidad (ej: "2026-12-16 DIN-120").' },
+  identificador_existente: { type: 'string', description: 'Solo destino "existente": identificador al que se agregan (ej: "2026-12-03 DIN-1000").' }
+};
+
 const MCP_TOOLS: McpToolDefinition[] = [
   {
     name: 'reporte_ventas_mes',
@@ -623,6 +643,24 @@ const MCP_TOOLS: McpToolDefinition[] = [
         codigo_confirmacion: { type: 'string', description: 'El codigo_confirmacion devuelto por buscar_base (vale 30 minutos y solo sirve con los mismos parámetros).' }
       },
       required: ['codigo_confirmacion']
+    }
+  },
+  {
+    name: 'buscar_base_por_ventas',
+    description: 'OTRA FORMA de "sacar base" / "liberar base", partiendo de las BASES QUE MÁS VENDEN (SOLO LECTURA, no modifica nada; no usa Asterisk). Flujo en 3 vistas (el rango de fecha de alta es obligatorio; banco 2 por defecto; teléfono de 10 dígitos; ventas = estado 7, fijo). (1) vista="bases": ranking numerado de identificadorOriginal con ventas, % del total, contactos totales, tasa de venta, disponibles (en los estados pedidos) y asesores; ordenable por ventas, tasa o disponibles. Muéstrelo y pregunte cuáles usar. (2) vista="asesores" con bases=[...] (y estados si el usuario pidió otros; por defecto No Contesta y Apagado): ranking de los asesores que hoy tienen esos contactos. Pregunte cuáles usar. (3) vista="resumen" con bases, estados, asesores y destino: total exacto a reasignar, desglose y codigo_confirmacion. SIEMPRE pregunte el destino: identificador nuevo (destino="nuevo", nombre opcional) o existente (destino="existente" + identificador_existente). Nunca se liberan los estados 7, 10, 26, 27, 30 ni 35. Un teléfono repetido se libera una sola vez. Con el resumen y la confirmación explícita del usuario, llame a aplicar_base_por_ventas.',
+    inputSchema: {
+      type: 'object',
+      properties: { vista: { type: 'string', enum: ['bases', 'asesores', 'resumen'], description: 'Paso del flujo: bases (ranking de bases), asesores (ranking de asesores de las bases elegidas) o resumen (total a reasignar y código).' }, ...VENTAS_PROPS },
+      required: ['vista']
+    }
+  },
+  {
+    name: 'aplicar_base_por_ventas',
+    description: 'ESCRIBE en la base de datos. Úsela SOLO después de buscar_base_por_ventas con vista="resumen", de mostrar el resumen al usuario y de recibir su confirmación explícita. Reciba EXACTAMENTE los mismos parámetros (bases, estados, asesores, destino, identificador, fechas, banco) más el codigo_confirmacion del resumen. Recalcula todo y solo aplica si nada cambió (y comprueba dentro de la transacción que ningún contacto sea una venta ni un estado prohibido); si cambió, no aplica y devuelve un resumen nuevo. Libera los contactos igual que aplicar_base en modo normal (asignado=0, estado=0, observaciones vacías, identificador nuevo o existente), crea en 0 los cupos que falten y guarda el historial (consúltelo con historial_base).',
+    inputSchema: {
+      type: 'object',
+      properties: { ...VENTAS_PROPS, codigo_confirmacion: { type: 'string', description: 'El codigo_confirmacion devuelto por la vista "resumen" (vale 30 minutos y solo sirve con los mismos parámetros).' } },
+      required: ['codigo_confirmacion', 'bases', 'asesores', 'destino']
     }
   },
   {
@@ -776,7 +814,7 @@ const MCP_TOOLS: McpToolDefinition[] = [
  * Anotaciones MCP: le dicen al cliente (Claude, ChatGPT) qué herramientas solo leen. Las de escritura trabajan en dos pasos
  * (vista previa y confirmación con código) y se declaran como no de solo lectura y destructivas para que sigan pidiendo permiso.
  */
-export const WRITE_TOOLS: readonly string[] = ['aplicar_base', 'encerar_cupos', 'asignar_base_usuario', 'encerar_cupo_usuario'];
+export const WRITE_TOOLS: readonly string[] = ['aplicar_base', 'aplicar_base_por_ventas', 'encerar_cupos', 'asignar_base_usuario', 'encerar_cupo_usuario'];
 export const toolAnnotations = (name: string) =>
   WRITE_TOOLS.includes(name)
     ? { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false }
@@ -873,6 +911,16 @@ app.post('/mcp', authenticateMcp, async (req: Request, res: Response) => {
           case 'aplicar_base': {
             const parsed = AplicarBaseInputSchema.parse(toolArgs);
             return rpcResult(await handleAplicarBase(parsed, String((req as any).userId)));
+          }
+
+          case 'buscar_base_por_ventas': {
+            const parsed = BuscarBasePorVentasInputSchema.parse(toolArgs);
+            return rpcResult(await handleBuscarBasePorVentas(parsed, String((req as any).userId)));
+          }
+
+          case 'aplicar_base_por_ventas': {
+            const parsed = AplicarBasePorVentasInputSchema.parse(toolArgs);
+            return rpcResult(await handleAplicarBasePorVentas(parsed, String((req as any).userId)));
           }
 
           case 'asignar_base_usuario': {
